@@ -1,0 +1,403 @@
+diff --git a/src/daemon/plymouthd-control.c b/src/daemon/plymouthd-control.c
+index 05e5579..c3ce38d 100644
+--- a/src/daemon/plymouthd-control.c
++++ b/src/daemon/plymouthd-control.c
+@@ -39,6 +39,7 @@
+ #include "plymouthd-session-private.h"
+ #include "plymouthd-splash-private.h"
+ #include "plymouthd-state-private.h"
++#include "plymouthd-touch-private.h"
+ #include "plymouthd-transition-private.h"
+ 
+ static void detach_from_running_session (plymouthd_t *daemon);
+@@ -94,6 +95,7 @@ quit_splash (plymouthd_t *daemon)
+                 plymouthd_splash_clear (daemon->splash);
+         }
+ 
++        plymouthd_touch_prompt (daemon, NULL);
+         plymouthd_devices_deactivate_keyboards (daemon->devices);
+ 
+         if (!plymouthd_transition_should_retain_splash (daemon->transition))
+@@ -214,6 +216,7 @@ plymouthd_handle_deactivate (plymouthd_t   *daemon,
+         plymouthd_cancel_pending_show (daemon);
+ 
+         plymouthd_devices_pause (daemon->devices);
++        plymouthd_touch_prompt (daemon, NULL);
+         plymouthd_devices_deactivate_keyboards (daemon->devices);
+ 
+         if (plymouthd_splash_get (daemon->splash) != NULL) {
+@@ -280,6 +283,7 @@ plymouthd_handle_quit (plymouthd_t   *daemon,
+         ply_trace ("closing log");
+         plymouthd_session_close_log (daemon->session);
+ 
++        plymouthd_touch_prompt (daemon, NULL);
+         plymouthd_devices_deactivate_keyboards (daemon->devices);
+ 
+         ply_trace ("unloading splash");
+diff --git a/src/daemon/plymouthd-display.c b/src/daemon/plymouthd-display.c
+index b70ebb5..6e93ecf 100644
+--- a/src/daemon/plymouthd-display.c
++++ b/src/daemon/plymouthd-display.c
+@@ -24,6 +24,7 @@
+ #include "plymouthd-splash-private.h"
+ #include "plymouthd-splash-delay-private.h"
+ #include "plymouthd-state-private.h"
++#include "plymouthd-touch-private.h"
+ 
+ static void
+ show_messages (plymouthd_t *daemon)
+@@ -126,6 +127,7 @@ plymouthd_handle_pixel_display_added (plymouthd_t         *daemon,
+                         plymouthd_splash_get (daemon->splash),
+                         display);
+                 plymouthd_update_display (daemon);
++                plymouthd_touch_attach (display, daemon);
+         }
+ }
+ 
+@@ -292,6 +294,7 @@ plymouthd_hide_splash (plymouthd_t *daemon)
+ {
+         ply_boot_splash_t *boot_splash;
+ 
++        plymouthd_touch_prompt (daemon, NULL);
+         boot_splash = plymouthd_splash_get (daemon->splash);
+         if (boot_splash != NULL &&
+             ply_boot_splash_uses_pixel_displays (boot_splash))
+diff --git a/src/daemon/plymouthd-environment.c b/src/daemon/plymouthd-environment.c
+index 61dda45..d288529 100644
+--- a/src/daemon/plymouthd-environment.c
++++ b/src/daemon/plymouthd-environment.c
+@@ -21,6 +21,7 @@
+ #include "plymouthd-process-private.h"
+ #include "plymouthd-splash-private.h"
+ #include "plymouthd-state-private.h"
++#include "plymouthd-touch-private.h"
+ 
+ static bool
+ redirect_standard_io_to_dev_null (void)
+@@ -105,6 +106,7 @@ plymouthd_initialize_environment (plymouthd_t *daemon,
+         ply_trace ("source built on %s", __DATE__);
+ 
+         daemon->interaction = plymouthd_interaction_new ();
++        plymouthd_interaction_watch_prompt (daemon->interaction, plymouthd_touch_prompt, daemon);
+         daemon->messages = plymouthd_messages_new ();
+ 
+         if (!ply_is_tracing_to_terminal ())
+diff --git a/src/daemon/plymouthd-interaction-private.h b/src/daemon/plymouthd-interaction-private.h
+index ed11a07..62c9179 100644
+--- a/src/daemon/plymouthd-interaction-private.h
++++ b/src/daemon/plymouthd-interaction-private.h
+@@ -22,6 +22,9 @@
+ typedef struct _plymouthd_interaction plymouthd_interaction_t;
+ 
+ PLY_PRIVATE plymouthd_interaction_t *plymouthd_interaction_new (void);
++PLY_PRIVATE void plymouthd_interaction_watch_prompt (plymouthd_interaction_t *interaction,
++                                                     void (*changed)(void *, const void *),
++                                                     void *data);
+ PLY_PRIVATE void plymouthd_interaction_free (plymouthd_interaction_t *interaction);
+ 
+ PLY_PRIVATE void plymouthd_interaction_queue_password (plymouthd_interaction_t *interaction,
+diff --git a/src/daemon/plymouthd-interaction.c b/src/daemon/plymouthd-interaction.c
+index b5422e8..ce1db90 100644
+--- a/src/daemon/plymouthd-interaction.c
++++ b/src/daemon/plymouthd-interaction.c
+@@ -44,6 +44,8 @@ struct _plymouthd_interaction
+         ply_list_t   *keystroke_watches;
+         ply_list_t   *entry_triggers;
+         ply_buffer_t *entry_buffer;
++        void (*prompt_changed)(void *, const void *);
++        void *prompt_data;
+ };
+ 
+ static void
+@@ -95,16 +97,32 @@ plymouthd_validate_prompt_input (ply_boot_splash_t *splash,
+         return ply_boot_splash_validate_input (splash, entry_text, add_text);
+ }
+ 
++void
++plymouthd_interaction_watch_prompt (plymouthd_interaction_t *interaction,
++                                    void (*changed)(void *, const void *),
++                                    void *data)
++{
++        interaction->prompt_changed = changed;
++        interaction->prompt_data = data;
++}
++
+ void
+ plymouthd_interaction_update_display (plymouthd_interaction_t *interaction,
+                                       ply_boot_splash_t       *splash)
+ {
+         ply_list_node_t *node;
+ 
++        node = ply_list_get_first_node (interaction->entry_triggers);
++        if (interaction->prompt_changed != NULL) {
++                plymouthd_entry_trigger_t *entry = node ? ply_list_node_get_data (node) : NULL;
++                bool password = entry && entry->type == PLYMOUTHD_ENTRY_TRIGGER_TYPE_PASSWORD;
++
++                interaction->prompt_changed (interaction->prompt_data,
++                                             password && splash ? entry : NULL);
++        }
+         if (splash == NULL)
+                 return;
+ 
+-        node = ply_list_get_first_node (interaction->entry_triggers);
+         if (node != NULL) {
+                 plymouthd_entry_trigger_t *entry_trigger;
+ 
+diff --git a/src/daemon/plymouthd-state-private.h b/src/daemon/plymouthd-state-private.h
+index 0ca49f6..a81c121 100644
+--- a/src/daemon/plymouthd-state-private.h
++++ b/src/daemon/plymouthd-state-private.h
+@@ -49,6 +49,11 @@ struct _plymouthd
+ 
+         plymouthd_settings_t     *settings;
+ 
++        struct _ply_touch        *touch;
++        struct _ply_osk          *osk;
++        struct xkb_keymap        *touch_keymap;
++        const void               *password_request;
++        bool                      revealing;
+         const char               *default_tty;
+ };
+ 
+diff --git a/src/daemon/plymouthd-touch-private.h b/src/daemon/plymouthd-touch-private.h
+new file mode 100644
+index 0000000..acec006
+--- /dev/null
++++ b/src/daemon/plymouthd-touch-private.h
+@@ -0,0 +1,6 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#pragma once
++#include "plymouthd-state-private.h"
++
++PLY_PRIVATE void plymouthd_touch_prompt (void *data, const void *request);
++PLY_PRIVATE void plymouthd_touch_attach (ply_pixel_display_t *display, void *data);
+diff --git a/src/daemon/plymouthd-touch.c b/src/daemon/plymouthd-touch.c
+new file mode 100644
+index 0000000..f14aed3
+--- /dev/null
++++ b/src/daemon/plymouthd-touch.c
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include <linux/input-event-codes.h>
++#include <xkbcommon/xkbcommon.h>
++
++#include "ply-osk.h"
++#include "ply-touch.h"
++#include "plymouthd-touch-private.h"
++#include "plymouthd-devices-private.h"
++#include "plymouthd-interaction-private.h"
++#include "plymouthd-splash-private.h"
++#include "plymouthd-transition-private.h"
++
++static void
++draw (void *data, ply_pixel_buffer_t *buffer, int x, int y,
++      int width, int height, ply_pixel_display_t *display)
++{
++        ply_osk_draw (data, buffer, width, height);
++}
++
++void
++plymouthd_touch_attach (ply_pixel_display_t *display, void *data)
++{
++        plymouthd_t *daemon = data;
++
++        if (daemon->osk)
++                ply_pixel_display_set_overlay (display, draw, daemon->osk);
++}
++
++static void
++detach (ply_pixel_display_t *display, void *data)
++{
++        ply_pixel_display_set_overlay (display, NULL, NULL);
++}
++
++static void
++dismiss (plymouthd_t *daemon)
++{
++        if (daemon->osk) {
++                plymouthd_devices_for_each_pixel_display (daemon->devices, detach, NULL);
++                ply_osk_free (daemon->osk);
++                daemon->osk = NULL;
++        }
++        daemon->revealing = false;
++}
++
++static void
++first_active (ply_pixel_display_t *display, void *data)
++{
++        ply_pixel_display_t **first = data;
++
++        if (!*first && ply_renderer_is_active (ply_pixel_display_get_renderer (display)))
++                *first = display;
++}
++
++/* Keep modifiers independent from the physical keyboard. The visual key
++ * legends describe US QWERTY even on systems using another console map. */
++static struct xkb_keymap *
++make_keymap (void)
++{
++        struct xkb_rule_names names = { .layout = "us", .variant = "altgr-intl" };
++        struct xkb_context *context = xkb_context_new (XKB_CONTEXT_NO_FLAGS);
++        struct xkb_keymap *keymap;
++
++        if (!context)
++                return NULL;
++        keymap = xkb_keymap_new_from_names (context, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
++        xkb_context_unref (context);
++        return keymap;
++}
++
++static void
++type_key (plymouthd_t *daemon, ply_boot_splash_t *splash, int key)
++{
++        unsigned modifiers = ply_osk_modifiers (daemon->osk);
++        struct xkb_state *state;
++        char text[8];
++        int length;
++
++        if (key == KEY_BACKSPACE) {
++                plymouthd_interaction_handle_backspace (daemon->interaction, splash);
++                return;
++        }
++        if (key == KEY_ENTER) {
++                plymouthd_interaction_handle_enter (daemon->interaction, splash, "");
++                return;
++        }
++        state = xkb_state_new (daemon->touch_keymap);
++        if (!state)
++                return;
++        if (modifiers & PLY_OSK_CAPS) {
++                xkb_state_update_key (state, KEY_CAPSLOCK + 8, XKB_KEY_DOWN);
++                xkb_state_update_key (state, KEY_CAPSLOCK + 8, XKB_KEY_UP);
++        }
++        if (modifiers & PLY_OSK_SHIFT)
++                xkb_state_update_key (state, KEY_LEFTSHIFT + 8, XKB_KEY_DOWN);
++        if (modifiers & PLY_OSK_ALTGR)
++                xkb_state_update_key (state, KEY_RIGHTALT + 8, XKB_KEY_DOWN);
++        length = xkb_state_key_get_utf8 (state, key + 8, text, sizeof text);
++        xkb_state_unref (state);
++        if (length > 0 && (size_t) length < sizeof text)
++                plymouthd_interaction_handle_input (daemon->interaction, splash, text, length);
++}
++
++static void
++on_touch (void *data, int phase, double x, double y)
++{
++        plymouthd_t *daemon = data;
++        ply_boot_splash_t *splash = plymouthd_splash_get (daemon->splash);
++        ply_pixel_display_t *display = NULL;
++        ply_pixel_buffer_t *buffer;
++        double old_x = x;
++        int key;
++
++        if (!daemon->password_request || !splash ||
++            !ply_boot_splash_uses_pixel_displays (splash) ||
++            plymouthd_transition_is_inactive (daemon->transition) ||
++            plymouthd_transition_has_deactivate (daemon->transition) ||
++            plymouthd_transition_has_quit (daemon->transition))
++                return;
++        plymouthd_devices_for_each_pixel_display (daemon->devices, first_active, &display);
++        if (!display || (plymouthd_devices_has_vt_console (daemon->devices) &&
++                         !plymouthd_devices_has_active_vt (daemon->devices))) {
++                dismiss (daemon);
++                return;
++        }
++        if (!daemon->osk) {
++                if (phase != PLY_TOUCH_DOWN)
++                        return;
++                if (!daemon->touch_keymap)
++                        daemon->touch_keymap = make_keymap ();
++                if (!daemon->touch_keymap)
++                        return;
++                daemon->osk = ply_osk_new ();
++                if (!daemon->osk)
++                        return;
++                daemon->revealing = true;
++                plymouthd_devices_for_each_pixel_display (daemon->devices, plymouthd_touch_attach, daemon);
++                return;
++        }
++        if (daemon->revealing) {
++                if (phase == PLY_TOUCH_RELEASE || phase == PLY_TOUCH_CANCEL)
++                        daemon->revealing = false;
++                return;
++        }
++        buffer = ply_renderer_get_buffer_for_head (ply_pixel_display_get_renderer (display),
++                                                   ply_pixel_display_get_renderer_head (display));
++        switch (ply_pixel_buffer_get_device_rotation (buffer)) {
++        case PLY_PIXEL_BUFFER_ROTATE_CLOCKWISE:
++                x = y;
++                y = 1 - old_x;
++                break;
++        case PLY_PIXEL_BUFFER_ROTATE_COUNTER_CLOCKWISE:
++                x = 1 - y;
++                y = old_x;
++                break;
++        case PLY_PIXEL_BUFFER_ROTATE_UPSIDE_DOWN:
++                x = 1 - x;
++                y = 1 - y;
++                break;
++        default:
++                break;
++        }
++        key = ply_osk_touch (daemon->osk, phase, x, y);
++        if (key < 0) {
++                dismiss (daemon);
++                return;
++        }
++        plymouthd_devices_for_each_pixel_display (daemon->devices, plymouthd_touch_attach, daemon);
++        if (key > 0)
++                type_key (daemon, splash, key);
++}
++
++void
++plymouthd_touch_prompt (void *data, const void *request)
++{
++        plymouthd_t *daemon = data;
++
++        if (daemon->password_request == request)
++                return;
++        daemon->password_request = NULL;
++        dismiss (daemon);
++        ply_touch_free (daemon->touch);
++        daemon->touch = NULL;
++        if (daemon->touch_keymap) {
++                xkb_keymap_unref (daemon->touch_keymap);
++                daemon->touch_keymap = NULL;
++        }
++        if (request && !plymouthd_transition_is_inactive (daemon->transition) &&
++            !plymouthd_transition_has_deactivate (daemon->transition) &&
++            !plymouthd_transition_has_quit (daemon->transition) &&
++            !ply_kernel_command_line_has_argument ("plymouth.no-touch")) {
++                daemon->password_request = request;
++                daemon->touch = ply_touch_new (daemon->loop, on_touch, daemon);
++        }
++}
+diff --git a/src/meson.build b/src/meson.build
+index 8ef30ea..a60b7da 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -46,6 +46,9 @@ ply_boot_server_dep = declare_dependency(
+ plymouthd_private_inc = include_directories('daemon')
+ 
+ plymouthd_private_sources = files(
++  'daemon/ply-touch.c',
++  'daemon/ply-osk.c',
++  'daemon/plymouthd-touch.c',
+   'daemon/plymouthd-actions.c',
+   'daemon/plymouthd.c',
+   'daemon/plymouthd-commands.c',
+@@ -76,12 +79,12 @@ plymouthd_private = static_library(
+   'plymouthd-private',
+   plymouthd_private_sources,
+   c_args: plymouthd_cflags,
+-  dependencies: [libply_dep, libply_splash_core_dep, ply_boot_server_dep],
++  dependencies: [libply_dep, libply_splash_core_dep, ply_boot_server_dep, libevdev_dep, libudev_dep, xkbcommon_dep],
+   include_directories: [config_h_inc, plymouthd_private_inc],
+ )
+ 
+ plymouthd_private_dep = declare_dependency(
+-  dependencies: [libply_dep, libply_splash_core_dep, ply_boot_server_dep],
++  dependencies: [libply_dep, libply_splash_core_dep, ply_boot_server_dep, libevdev_dep, libudev_dep, xkbcommon_dep],
+   include_directories: [include_directories('.'), plymouthd_private_inc],
+   link_with: plymouthd_private,
+ )

@@ -1,0 +1,570 @@
+diff --git a/src/daemon/ply-touch.c b/src/daemon/ply-touch.c
+new file mode 100644
+index 0000000..7ca177d
+--- /dev/null
++++ b/src/daemon/ply-touch.c
+@@ -0,0 +1,535 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++
++#include "config.h"
++#include "ply-touch.h"
++
++#include <stddef.h>
++
++#ifdef HAVE_UDEV
++
++#include <errno.h>
++#include <fcntl.h>
++#include <libevdev/libevdev.h>
++#include <libudev.h>
++#include <locale.h>
++#include <math.h>
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "ply-utils.h"
++
++typedef struct _touch_device touch_device_t;
++
++struct _touch_device
++{
++        touch_device_t *next;
++        ply_touch_t *owner;
++        ply_fd_watch_t *watch;
++        struct libevdev *evdev;
++        char *syspath;
++        int fd;
++        int button;
++        int x_axis, y_axis;
++        bool multitouch;
++        bool blocked;
++        int slot, tracking_id;
++        double matrix[6];
++        double x, y;
++};
++
++struct _ply_touch
++{
++        ply_event_loop_t *loop;
++        struct udev *udev;
++        struct udev_monitor *monitor;
++        ply_fd_watch_t *monitor_watch;
++        touch_device_t *devices;
++        touch_device_t *active;
++        void (*callback)(void *data, int phase, double x, double y);
++        void *data;
++        unsigned int references;
++        bool stopped;
++        bool test_tablet;
++};
++
++static void
++destroy_device (touch_device_t *device)
++{
++        if (device->watch)
++                ply_event_loop_stop_watching_fd (device->owner->loop, device->watch);
++        if (device->evdev)
++                libevdev_free (device->evdev);
++        if (device->fd >= 0)
++                close (device->fd);
++        free (device->syspath);
++        free (device);
++}
++
++static void
++drop_reference (ply_touch_t *touch)
++{
++        if (--touch->references != 0)
++                return;
++        if (touch->monitor_watch)
++                ply_event_loop_stop_watching_fd (touch->loop, touch->monitor_watch);
++        while (touch->devices) {
++                touch_device_t *device = touch->devices;
++
++                touch->devices = device->next;
++                destroy_device (device);
++        }
++        udev_monitor_unref (touch->monitor);
++        udev_unref (touch->udev);
++        free (touch);
++}
++
++static void
++emit (touch_device_t *device, int phase)
++{
++        ply_touch_t *touch = device->owner;
++
++        if (!touch->stopped)
++                touch->callback (touch->data, phase, device->x, device->y);
++}
++
++static void
++cancel (touch_device_t *device)
++{
++        if (device->owner->active == device) {
++                device->owner->active = NULL;
++                emit (device, PLY_TOUCH_CANCEL);
++        }
++}
++
++static void
++remove_device (touch_device_t *device)
++{
++        touch_device_t **link = &device->owner->devices;
++
++        while (*link != device)
++                link = &(*link)->next;
++        *link = device->next;
++        cancel (device);
++        destroy_device (device);
++}
++
++static bool
++parse_calibration (const char *text, double matrix[6])
++{
++        double values[6];
++        locale_t locale;
++        bool valid = false;
++
++        if (!text)
++                return false;
++        locale = newlocale (LC_NUMERIC_MASK, "C", (locale_t) 0);
++        if (!locale)
++                return false;
++
++        for (size_t i = 0; i < 6; i++) {
++                char *next;
++
++                values[i] = strtod_l (text, &next, locale);
++                if (text == next || !isfinite (values[i]) ||
++                    (*next && !strchr (" \t\r\n", *next)))
++                        goto out;
++                text = next;
++        }
++        text += strspn (text, " \t\r\n");
++        if (*text == '\0') {
++                memcpy (matrix, values, sizeof values);
++                valid = true;
++        }
++
++out:
++        freelocale (locale);
++        return valid;
++}
++
++static void
++update_calibration (touch_device_t *device, struct udev_device *udev_device)
++{
++        const char *property = udev_device_get_property_value (udev_device, "LIBINPUT_CALIBRATION_MATRIX");
++        double matrix[6];
++
++        if (!parse_calibration (property, matrix) ||
++            memcmp (device->matrix, matrix, sizeof matrix) == 0)
++                return;
++        memcpy (device->matrix, matrix, sizeof matrix);
++        if (device->owner->active == device) {
++                device->blocked = true;
++                cancel (device);
++        }
++}
++
++static double
++unit_coordinate (double value)
++{
++        if (!isfinite (value) || value < 0)
++                return 0;
++        if (value > 1)
++                return 1;
++        return value;
++}
++
++static void
++get_position (touch_device_t *device, int slot, double *x, double *y)
++{
++        const struct input_absinfo *x_range, *y_range;
++        double x_normalized, y_normalized;
++        int raw_x, raw_y;
++
++        x_range = libevdev_get_abs_info (device->evdev, device->x_axis);
++        y_range = libevdev_get_abs_info (device->evdev, device->y_axis);
++        if (device->multitouch) {
++                raw_x = libevdev_get_slot_value (device->evdev, slot, device->x_axis);
++                raw_y = libevdev_get_slot_value (device->evdev, slot, device->y_axis);
++        } else {
++                raw_x = x_range->value;
++                raw_y = y_range->value;
++        }
++
++        x_normalized = (raw_x - (double) x_range->minimum) /
++                       (x_range->maximum - (double) x_range->minimum);
++        y_normalized = (raw_y - (double) y_range->minimum) /
++                       (y_range->maximum - (double) y_range->minimum);
++        *x = unit_coordinate (device->matrix[0] * x_normalized +
++                              device->matrix[1] * y_normalized + device->matrix[2]);
++        *y = unit_coordinate (device->matrix[3] * x_normalized +
++                              device->matrix[4] * y_normalized + device->matrix[5]);
++}
++
++static int
++get_contacts (touch_device_t *device, int *slot, int *tracking_id)
++{
++        int slots, count = 0;
++
++        if (!device->multitouch) {
++                *slot = 0;
++                *tracking_id = 0;
++                return libevdev_get_event_value (device->evdev, EV_KEY, device->button) != 0;
++        }
++
++        slots = libevdev_get_num_slots (device->evdev);
++        for (int i = 0; i < slots; i++) {
++                int id = libevdev_get_slot_value (device->evdev, i, ABS_MT_TRACKING_ID);
++
++                if (id < 0)
++                        continue;
++                if (++count > 1)
++                        break;
++                *slot = i;
++                *tracking_id = id;
++        }
++        return count;
++}
++
++static void
++process_frame (touch_device_t *device)
++{
++        ply_touch_t *touch = device->owner;
++        int slot = 0, tracking_id = 0;
++        int count = get_contacts (device, &slot, &tracking_id);
++        double x, y;
++
++        if (count == 0) {
++                device->blocked = false;
++                if (touch->active == device) {
++                        get_position (device, device->slot, &device->x, &device->y);
++                        touch->active = NULL;
++                        emit (device, PLY_TOUCH_RELEASE);
++                }
++                return;
++        }
++
++        if (count > 1 || (touch->active && touch->active != device) ||
++            (touch->active == device && (device->slot != slot ||
++                                         device->tracking_id != tracking_id))) {
++                device->blocked = true;
++                cancel (device);
++                return;
++        }
++        if (device->blocked)
++                return;
++
++        get_position (device, slot, &x, &y);
++        if (!touch->active) {
++                touch->active = device;
++                device->slot = slot;
++                device->tracking_id = tracking_id;
++                device->x = x;
++                device->y = y;
++                emit (device, PLY_TOUCH_DOWN);
++        } else if (device->x != x || device->y != y) {
++                device->x = x;
++                device->y = y;
++                emit (device, PLY_TOUCH_MOVE);
++        }
++}
++
++static void
++on_device_ready (void *user_data, int fd)
++{
++        touch_device_t *device = user_data;
++        ply_touch_t *touch = device->owner;
++        struct input_event event;
++        unsigned int flags = LIBEVDEV_READ_FLAG_NORMAL;
++        int status = 0;
++
++        (void) fd;
++        touch->references++;
++        while (!touch->stopped) {
++                status = libevdev_next_event (device->evdev, flags, &event);
++                if (status == LIBEVDEV_READ_STATUS_SYNC) {
++                        if (flags == LIBEVDEV_READ_FLAG_NORMAL) {
++                                device->blocked = true;
++                                flags = LIBEVDEV_READ_FLAG_SYNC;
++                                cancel (device);
++                        }
++                        continue;
++                }
++                if (status == -EAGAIN && flags == LIBEVDEV_READ_FLAG_SYNC) {
++                        int slot, tracking_id;
++
++                        device->blocked = get_contacts (device, &slot, &tracking_id) > 0;
++                        flags = LIBEVDEV_READ_FLAG_NORMAL;
++                        continue;
++                }
++                if (status == -EINTR)
++                        continue;
++                if (status != LIBEVDEV_READ_STATUS_SUCCESS)
++                        break;
++                if (event.type == EV_SYN && event.code == SYN_REPORT)
++                        process_frame (device);
++        }
++        if (!touch->stopped && status < 0 && status != -EAGAIN)
++                remove_device (device);
++        drop_reference (touch);
++}
++
++static void
++on_device_disconnect (void *user_data, int fd)
++{
++        touch_device_t *device = user_data;
++        ply_touch_t *touch = device->owner;
++
++        (void) fd;
++        touch->references++;
++        /* The event loop is already removing this watch. */
++        device->watch = NULL;
++        remove_device (device);
++        drop_reference (touch);
++}
++
++static bool
++has_axis (struct libevdev *evdev, int axis)
++{
++        const struct input_absinfo *info = libevdev_get_abs_info (evdev, axis);
++
++        return info && info->maximum > info->minimum;
++}
++
++static bool
++is_test_tablet (struct libevdev *evdev)
++{
++        const char *name = libevdev_get_name (evdev);
++
++        return libevdev_get_id_bustype (evdev) == BUS_USB &&
++               libevdev_get_id_vendor (evdev) == 0x0627 &&
++               libevdev_get_id_product (evdev) == 1 &&
++               name && (strcmp (name, "QEMU QEMU USB Tablet") == 0 ||
++                        strcmp (name, "QEMU USB Tablet") == 0);
++}
++
++static void
++add_device (ply_touch_t *touch, struct udev_device *udev_device)
++{
++        const char *path = udev_device_get_devnode (udev_device);
++        const char *syspath = udev_device_get_syspath (udev_device);
++        const char *sysname = udev_device_get_sysname (udev_device);
++        const char *property = udev_device_get_property_value (udev_device, "ID_INPUT_TOUCHSCREEN");
++        touch_device_t *device;
++        bool touchscreen, tablet;
++        int slot, tracking_id;
++
++        if (!path || !syspath || !sysname || strncmp (sysname, "event", 5) != 0)
++                return;
++        for (device = touch->devices; device; device = device->next) {
++                if (strcmp (device->syspath, syspath) == 0) {
++                        update_calibration (device, udev_device);
++                        return;
++                }
++        }
++
++        device = calloc (1, sizeof *device);
++        if (!device)
++                return;
++        device->owner = touch;
++        device->fd = open (path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++        if (device->fd < 0)
++                goto fail;
++        device->evdev = libevdev_new ();
++        if (!device->evdev || libevdev_set_fd (device->evdev, device->fd) < 0)
++                goto fail;
++
++        tablet = touch->test_tablet && is_test_tablet (device->evdev);
++        touchscreen = (property && strcmp (property, "1") == 0) ||
++                      (libevdev_has_property (device->evdev, INPUT_PROP_DIRECT) &&
++                       !libevdev_has_event_code (device->evdev, EV_KEY, BTN_TOOL_PEN));
++        if (!touchscreen && !tablet)
++                goto fail;
++
++        device->multitouch = !tablet && libevdev_get_num_slots (device->evdev) > 0 &&
++                             libevdev_has_event_code (device->evdev, EV_ABS, ABS_MT_TRACKING_ID) &&
++                             has_axis (device->evdev, ABS_MT_POSITION_X) &&
++                             has_axis (device->evdev, ABS_MT_POSITION_Y);
++        device->button = tablet ? BTN_LEFT : BTN_TOUCH;
++        device->x_axis = device->multitouch ? ABS_MT_POSITION_X : ABS_X;
++        device->y_axis = device->multitouch ? ABS_MT_POSITION_Y : ABS_Y;
++        if (!device->multitouch &&
++            (!libevdev_has_event_code (device->evdev, EV_KEY, device->button) ||
++             !has_axis (device->evdev, device->x_axis) ||
++             !has_axis (device->evdev, device->y_axis)))
++                goto fail;
++
++        device->syspath = strdup (syspath);
++        if (!device->syspath)
++                goto fail;
++        device->matrix[0] = device->matrix[4] = 1;
++        update_calibration (device, udev_device);
++
++        /* Contacts that began before the prompt must never generate a key. */
++        device->blocked = get_contacts (device, &slot, &tracking_id) > 0;
++        device->watch = ply_event_loop_watch_fd (touch->loop,
++                                                 device->fd,
++                                                 PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
++                                                 on_device_ready,
++                                                 on_device_disconnect,
++                                                 device);
++        device->next = touch->devices;
++        touch->devices = device;
++        return;
++
++fail:
++        destroy_device (device);
++}
++
++static void
++on_monitor_ready (void *user_data, int fd)
++{
++        ply_touch_t *touch = user_data;
++        struct udev_device *udev_device;
++
++        (void) fd;
++        touch->references++;
++        while (!touch->stopped && (udev_device = udev_monitor_receive_device (touch->monitor))) {
++                const char *action = udev_device_get_action (udev_device);
++                const char *syspath = udev_device_get_syspath (udev_device);
++
++                if (action && strcmp (action, "remove") == 0 && syspath) {
++                        for (touch_device_t *device = touch->devices; device; device = device->next) {
++                                if (strcmp (device->syspath, syspath) != 0)
++                                        continue;
++                                remove_device (device);
++                                break;
++                        }
++                } else if (action && (strcmp (action, "add") == 0 || strcmp (action, "change") == 0)) {
++                        add_device (touch, udev_device);
++                }
++                udev_device_unref (udev_device);
++        }
++        drop_reference (touch);
++}
++
++static void
++on_monitor_disconnect (void *user_data, int fd)
++{
++        ply_touch_t *touch = user_data;
++
++        (void) fd;
++        touch->monitor_watch = NULL;
++}
++
++ply_touch_t *
++ply_touch_new (ply_event_loop_t *loop,
++               void (*callback)(void *data, int phase, double x, double y),
++               void *data)
++{
++        ply_touch_t *touch = calloc (1, sizeof *touch);
++        struct udev_enumerate *enumerate;
++        struct udev_list_entry *entry;
++
++        if (!touch)
++                return NULL;
++        touch->references = 1;
++        touch->loop = loop;
++        touch->callback = callback;
++        touch->data = data;
++        touch->test_tablet = ply_kernel_command_line_has_argument ("plymouth.touch-test");
++        touch->udev = udev_new ();
++        if (!touch->udev) {
++                drop_reference (touch);
++                return NULL;
++        }
++
++        /* Start monitoring before enumeration so a device cannot arrive between them. */
++        touch->monitor = udev_monitor_new_from_netlink (touch->udev, "udev");
++        if (touch->monitor &&
++            udev_monitor_filter_add_match_subsystem_devtype (touch->monitor, "input", NULL) >= 0 &&
++            udev_monitor_enable_receiving (touch->monitor) >= 0)
++                touch->monitor_watch = ply_event_loop_watch_fd (loop,
++                                                                udev_monitor_get_fd (touch->monitor),
++                                                                PLY_EVENT_LOOP_FD_STATUS_HAS_DATA,
++                                                                on_monitor_ready,
++                                                                on_monitor_disconnect,
++                                                                touch);
++
++        enumerate = udev_enumerate_new (touch->udev);
++        if (enumerate) {
++                udev_enumerate_add_match_subsystem (enumerate, "input");
++                udev_enumerate_scan_devices (enumerate);
++                udev_list_entry_foreach (entry, udev_enumerate_get_list_entry (enumerate)) {
++                        struct udev_device *udev_device;
++
++                        udev_device = udev_device_new_from_syspath (touch->udev, udev_list_entry_get_name (entry));
++                        if (udev_device) {
++                                add_device (touch, udev_device);
++                                udev_device_unref (udev_device);
++                        }
++                }
++                udev_enumerate_unref (enumerate);
++        }
++        return touch;
++}
++
++void
++ply_touch_free (ply_touch_t *touch)
++{
++        if (touch && !touch->stopped) {
++                touch->stopped = true;
++                drop_reference (touch);
++        }
++}
++
++#else
++
++ply_touch_t *
++ply_touch_new (ply_event_loop_t *loop,
++               void (*callback)(void *data, int phase, double x, double y),
++               void *data)
++{
++        (void) loop;
++        (void) callback;
++        (void) data;
++        return NULL;
++}
++
++void
++ply_touch_free (ply_touch_t *touch)
++{
++        (void) touch;
++}
++
++#endif
+diff --git a/src/daemon/ply-touch.h b/src/daemon/ply-touch.h
+new file mode 100644
+index 0000000..b0ae43f
+--- /dev/null
++++ b/src/daemon/ply-touch.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef PLY_TOUCH_H
++#define PLY_TOUCH_H
++
++#include "ply-event-loop.h"
++
++typedef struct _ply_touch ply_touch_t;
++
++enum
++{
++        PLY_TOUCH_DOWN,
++        PLY_TOUCH_MOVE,
++        PLY_TOUCH_RELEASE,
++        PLY_TOUCH_CANCEL,
++};
++
++/* Positions use normalized screen coordinates. Freeing touch from a callback is safe. */
++ply_touch_t *ply_touch_new (ply_event_loop_t *loop,
++                            void (*callback)(void *data, int phase, double x, double y),
++                            void             *data);
++void ply_touch_free (ply_touch_t *touch);
++
++#endif

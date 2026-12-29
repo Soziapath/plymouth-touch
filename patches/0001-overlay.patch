@@ -1,0 +1,136 @@
+diff --git a/src/libply-splash-core/ply-pixel-buffer.c b/src/libply-splash-core/ply-pixel-buffer.c
+index 8ff21fc..c9e6755 100644
+--- a/src/libply-splash-core/ply-pixel-buffer.c
++++ b/src/libply-splash-core/ply-pixel-buffer.c
+@@ -940,6 +940,18 @@ ply_pixel_buffer_fill_with_buffer (ply_pixel_buffer_t *canvas,
+                                                                 1.0);
+ }
+ 
++void
++ply_pixel_buffer_damage_all (ply_pixel_buffer_t *buffer)
++{
++        ply_pixel_buffer_add_updated_area (buffer, &buffer->area);
++}
++
++size_t
++ply_pixel_buffer_get_byte_size (ply_pixel_buffer_t *buffer)
++{
++        return buffer->area.width * buffer->area.height * sizeof (uint32_t);
++}
++
+ uint32_t *
+ ply_pixel_buffer_get_argb32_data (ply_pixel_buffer_t *buffer)
+ {
+diff --git a/src/libply-splash-core/ply-pixel-buffer.h b/src/libply-splash-core/ply-pixel-buffer.h
+index f4bef5a..a1026d6 100644
+--- a/src/libply-splash-core/ply-pixel-buffer.h
++++ b/src/libply-splash-core/ply-pixel-buffer.h
+@@ -52,6 +52,8 @@ ply_pixel_buffer_t *
+ ply_pixel_buffer_new_with_device_rotation (unsigned long               width,
+                                            unsigned long               height,
+                                            ply_pixel_buffer_rotation_t device_rotation);
++void ply_pixel_buffer_damage_all (ply_pixel_buffer_t *buffer);
++size_t ply_pixel_buffer_get_byte_size (ply_pixel_buffer_t *buffer);
+ void ply_pixel_buffer_free (ply_pixel_buffer_t *buffer);
+ void ply_pixel_buffer_get_size (ply_pixel_buffer_t *buffer,
+                                 ply_rectangle_t    *size);
+diff --git a/src/libply-splash-core/ply-pixel-display.c b/src/libply-splash-core/ply-pixel-display.c
+index 6239803..8b97dd5 100644
+--- a/src/libply-splash-core/ply-pixel-display.c
++++ b/src/libply-splash-core/ply-pixel-display.c
+@@ -27,6 +27,7 @@
+ #include <stdint.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -55,6 +56,10 @@ struct _ply_pixel_display
+         ply_pixel_display_draw_handler_t draw_handler;
+         void                            *draw_handler_user_data;
+ 
++        ply_pixel_display_draw_handler_t overlay;
++        void                            *overlay_data;
++        uint32_t                        *saved_pixels;
++        size_t                           saved_size;
+         int                              pause_count;
+ };
+ 
+@@ -118,9 +123,53 @@ ply_pixel_display_flush (ply_pixel_display_t *display)
+         if (display->pause_count > 0)
+                 return;
+ 
++        /* The renderer consumes damage synchronously. Keep the uncomposited
++         * theme between frames, including across nested pause/unpause calls. */
++        if (display->overlay != NULL) {
++                ply_pixel_buffer_t *buffer = ply_renderer_get_buffer_for_head (display->renderer, display->head);
++                uint32_t *pixels = ply_pixel_buffer_get_argb32_data (buffer);
++                size_t size = ply_pixel_buffer_get_byte_size (buffer);
++                bool opaque = ply_pixel_buffer_is_opaque (buffer);
++
++                if (size != display->saved_size) {
++                        uint32_t *replacement = realloc (display->saved_pixels, size);
++
++                        if (!replacement) {
++                                ply_renderer_flush_head (display->renderer, display->head);
++                                return;
++                        }
++                        display->saved_pixels = replacement;
++                        display->saved_size = size;
++                }
++                memcpy (display->saved_pixels, pixels, size);
++                display->overlay (display->overlay_data, buffer, 0, 0,
++                                  display->width, display->height, display);
++                ply_renderer_flush_head (display->renderer, display->head);
++                memcpy (pixels, display->saved_pixels, size);
++                ply_pixel_buffer_set_opaque (buffer, opaque);
++                return;
++        }
+         ply_renderer_flush_head (display->renderer, display->head);
+ }
+ 
++void
++ply_pixel_display_set_overlay (ply_pixel_display_t              *display,
++                               ply_pixel_display_draw_handler_t  handler,
++                               void                             *data)
++{
++        ply_pixel_buffer_t *buffer = ply_renderer_get_buffer_for_head (display->renderer, display->head);
++
++        if (handler == NULL) {
++                free (display->saved_pixels);
++                display->saved_pixels = NULL;
++                display->saved_size = 0;
++        }
++        ply_pixel_buffer_damage_all (buffer);
++        display->overlay = handler;
++        display->overlay_data = data;
++        ply_pixel_display_draw_area (display, 0, 0, display->width, display->height);
++}
++
+ void
+ ply_pixel_display_pause_updates (ply_pixel_display_t *display)
+ {
+@@ -174,6 +223,7 @@ ply_pixel_display_free (ply_pixel_display_t *display)
+         if (display == NULL)
+                 return;
+ 
++        free (display->saved_pixels);
+         free (display);
+ }
+ 
+diff --git a/src/libply-splash-core/ply-pixel-display.h b/src/libply-splash-core/ply-pixel-display.h
+index 5fff2e4..cc31761 100644
+--- a/src/libply-splash-core/ply-pixel-display.h
++++ b/src/libply-splash-core/ply-pixel-display.h
+@@ -57,6 +57,10 @@ void ply_pixel_display_set_draw_handler (ply_pixel_display_t             *displa
+                                          ply_pixel_display_draw_handler_t draw_handler,
+                                          void                            *user_data);
+ 
++void ply_pixel_display_set_overlay (ply_pixel_display_t              *display,
++                                    ply_pixel_display_draw_handler_t  handler,
++                                    void                             *data);
++
+ void ply_pixel_display_draw_area (ply_pixel_display_t *display,
+                                   int                  x,
+                                   int                  y,

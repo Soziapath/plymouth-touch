@@ -1,0 +1,162 @@
+diff --git a/tests/meson.build b/tests/meson.build
+index 48c873f..d0263dd 100644
+--- a/tests/meson.build
++++ b/tests/meson.build
+@@ -976,3 +976,12 @@ test(
+   suite: ['functional', 'boot-server'],
+   timeout: 15,
+ )
++
++if libudev_dep.found()
++  touch_test = executable('test-touch', 'test-touch.c',
++    c_args: test_c_args + ['-UNDEBUG'],
++    dependencies: [libply_dep, libevdev_dep, libudev_dep],
++    include_directories: config_h_inc,
++  )
++  test('touch', touch_test, suite: ['unit', 'plymouthd'])
++endif
+diff --git a/tests/test-touch.c b/tests/test-touch.c
+new file mode 100644
+index 0000000..eaef97d
+--- /dev/null
++++ b/tests/test-touch.c
+@@ -0,0 +1,139 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "../src/daemon/ply-touch.c"
++
++#include <assert.h>
++
++typedef struct
++{
++        ply_touch_t *touch;
++        int phases[8];
++        double x, y;
++        int count;
++        bool free_on_down;
++} callback_context_t;
++
++static void
++on_touch (void *data, int phase, double x, double y)
++{
++        callback_context_t *context = data;
++
++        assert (context->count < 8);
++        context->phases[context->count++] = phase;
++        context->x = x;
++        context->y = y;
++        if (context->free_on_down && phase == PLY_TOUCH_DOWN)
++                ply_touch_free (context->touch);
++}
++
++static touch_device_t *
++fixture_new (callback_context_t *context, bool multi)
++{
++        struct input_absinfo x_range = {.minimum = -500, .maximum = 500};
++        struct input_absinfo y_range = {.minimum = 100, .maximum = 1100};
++        struct input_absinfo slots = {.minimum = 0, .maximum = 1};
++        struct input_absinfo tracking = {.minimum = 0, .maximum = 65535};
++        touch_device_t *device = calloc (1, sizeof *device);
++        ply_touch_t *touch = calloc (1, sizeof *touch);
++
++        assert (device && touch);
++        touch->references = 1;
++        touch->devices = device;
++        touch->callback = on_touch;
++        touch->data = context;
++        context->touch = touch;
++        device->owner = touch;
++        device->fd = -1;
++        device->evdev = libevdev_new ();
++        assert (device->evdev);
++        device->matrix[0] = device->matrix[4] = 1;
++        device->multitouch = multi;
++        device->button = BTN_TOUCH;
++        device->x_axis = multi ? ABS_MT_POSITION_X : ABS_X;
++        device->y_axis = multi ? ABS_MT_POSITION_Y : ABS_Y;
++        assert (libevdev_enable_event_code (device->evdev, EV_ABS, device->x_axis, &x_range) == 0);
++        assert (libevdev_enable_event_code (device->evdev, EV_ABS, device->y_axis, &y_range) == 0);
++        if (multi) {
++                assert (libevdev_enable_event_code (device->evdev, EV_ABS, ABS_MT_SLOT, &slots) == 0);
++                assert (libevdev_enable_event_code (device->evdev, EV_ABS, ABS_MT_TRACKING_ID, &tracking) == 0);
++                assert (libevdev_set_slot_value (device->evdev, 0, ABS_MT_TRACKING_ID, -1) == 0);
++                assert (libevdev_set_slot_value (device->evdev, 1, ABS_MT_TRACKING_ID, -1) == 0);
++        } else {
++                assert (libevdev_enable_event_code (device->evdev, EV_KEY, BTN_TOUCH, NULL) == 0);
++        }
++        return device;
++}
++
++static void
++test_single (void)
++{
++        callback_context_t context = {0};
++        touch_device_t *device = fixture_new (&context, false);
++
++        assert (parse_calibration ("0 1 0 -1 0 1", device->matrix));
++        assert (!parse_calibration ("0 0 inf 0 0 0", device->matrix));
++        assert (!parse_calibration ("0 0 0 0 0 0 1", device->matrix));
++        assert (libevdev_set_event_value (device->evdev, EV_ABS, ABS_X, 250) == 0);
++        assert (libevdev_set_event_value (device->evdev, EV_ABS, ABS_Y, 600) == 0);
++        assert (libevdev_set_event_value (device->evdev, EV_KEY, BTN_TOUCH, 1) == 0);
++        process_frame (device);
++        assert (context.phases[0] == PLY_TOUCH_DOWN && context.x == .5 && context.y == .25);
++        assert (libevdev_set_event_value (device->evdev, EV_ABS, ABS_Y, 850) == 0);
++        process_frame (device);
++        assert (context.phases[1] == PLY_TOUCH_MOVE && context.x == .75 && context.y == .25);
++        assert (libevdev_set_event_value (device->evdev, EV_KEY, BTN_TOUCH, 0) == 0);
++        process_frame (device);
++        assert (context.phases[2] == PLY_TOUCH_RELEASE && context.count == 3);
++        ply_touch_free (context.touch);
++}
++
++static void
++test_multitouch (void)
++{
++        callback_context_t context = {0};
++        touch_device_t *device = fixture_new (&context, true);
++
++        assert (libevdev_set_slot_value (device->evdev, 0, ABS_MT_TRACKING_ID, 1) == 0);
++        process_frame (device);
++        assert (context.phases[0] == PLY_TOUCH_DOWN);
++        assert (libevdev_set_slot_value (device->evdev, 1, ABS_MT_TRACKING_ID, 2) == 0);
++        process_frame (device);
++        assert (context.phases[1] == PLY_TOUCH_CANCEL);
++        assert (libevdev_set_slot_value (device->evdev, 0, ABS_MT_TRACKING_ID, -1) == 0);
++        process_frame (device);
++        assert (libevdev_set_slot_value (device->evdev, 1, ABS_MT_TRACKING_ID, -1) == 0);
++        process_frame (device);
++        assert (context.count == 2);
++        assert (libevdev_set_slot_value (device->evdev, 1, ABS_MT_TRACKING_ID, 3) == 0);
++        assert (libevdev_set_slot_value (device->evdev, 1, ABS_MT_POSITION_X, 0) == 0);
++        assert (libevdev_set_slot_value (device->evdev, 1, ABS_MT_POSITION_Y, 600) == 0);
++        process_frame (device);
++        assert (context.phases[2] == PLY_TOUCH_DOWN && context.x == .5 && context.y == .5);
++        assert (libevdev_set_slot_value (device->evdev, 1, ABS_MT_TRACKING_ID, -1) == 0);
++        process_frame (device);
++        assert (context.phases[3] == PLY_TOUCH_RELEASE && context.count == 4);
++        ply_touch_free (context.touch);
++}
++
++static void
++test_free_from_callback (void)
++{
++        callback_context_t context = {.free_on_down = true};
++        touch_device_t *device = fixture_new (&context, false);
++
++        context.touch->references++;
++        assert (libevdev_set_event_value (device->evdev, EV_KEY, BTN_TOUCH, 1) == 0);
++        process_frame (device);
++        assert (context.count == 1 && context.touch->stopped);
++        cancel (device);
++        assert (context.count == 1);
++        drop_reference (context.touch);
++}
++
++int
++main (void)
++{
++        test_single ();
++        test_multitouch ();
++        test_free_from_callback ();
++        return 0;
++}
