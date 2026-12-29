@@ -20,7 +20,8 @@ def wait_until(check, timeout=60):
     return True
 
 
-def test_vm(qemu, kernel, initrd, directory, screenshots):
+def test_vm(qemu, kernel, initrd, directory, screenshots, resolution):
+    width, height = map(int, resolution.split("x"))
     disk = directory / "disk.img"
     with disk.open("wb") as stream:
         stream.truncate(32 * 1024 * 1024)
@@ -34,7 +35,8 @@ def test_vm(qemu, kernel, initrd, directory, screenshots):
     monitor = directory / "qmp"
     command = [
         qemu, "-machine", "accel=kvm:tcg", "-m", "1024", "-display", "none",
-        "-vga", "virtio", "-device", "qemu-xhci", "-device", "usb-tablet,id=tablet",
+        "-vga", "none", "-device", f"virtio-vga,xres={width},yres={height}",
+        "-device", "qemu-xhci", "-device", "usb-tablet,id=tablet",
         "-drive", f"file={disk},format=raw,if=virtio",
         "-serial", f"file:{serial}", "-qmp", f"unix:{monitor},server=on,wait=off",
         "-kernel", kernel, "-initrd", initrd, "-append",
@@ -80,7 +82,7 @@ def test_vm(qemu, kernel, initrd, directory, screenshots):
                     image.save(screenshots / f"{name}.png")
                 return image
 
-            def tap(col, row):
+            def tap(col, row, hold=0.15, settle=0.15):
                 x = int((col + 0.5) * 32767 / 12)
                 y = int((0.6 + (row + 0.5) * 0.08) * 32767)
                 for down in (True, False):
@@ -89,7 +91,7 @@ def test_vm(qemu, kernel, initrd, directory, screenshots):
                         {"type": "abs", "data": {"axis": "y", "value": y}},
                         {"type": "btn", "data": {"button": "left", "down": down}},
                     ])
-                    time.sleep(0.15)
+                    time.sleep(hold if down else settle)
 
             def physical(*keys):
                 send("send-key", keys=[{"type": "qcode", "data": key} for key in keys])
@@ -106,9 +108,19 @@ def test_vm(qemu, kernel, initrd, directory, screenshots):
             send("qmp_capabilities")
             time.sleep(1)
             prompt = capture("prompt")
+            assert prompt.size == (width, height), prompt.size
             tap(0, 2)  # Reveals the keyboard over the A key.
             visible = capture("keyboard")
             check_visible(prompt, visible)
+            # A brief touch must remain visible after finger-up, then clear.
+            tap(7, 2, hold=0.025, settle=0.045)
+            flash = capture("feedback")
+            w, h = flash.size
+            point = (int(w * 7.25 / 12), int(h * 0.80))
+            assert flash.getpixel(point) == (101, 232, 225), "Missing short-tap flash"
+            time.sleep(0.25)
+            assert capture("settled").getpixel(point) == visible.getpixel(point)
+            tap(11, 3)  # Remove the test key.
             tap(11, 4)
             dismissed = capture("dismissed")
             if ImageChops.difference(keyboard_corner(prompt), keyboard_corner(dismissed)).getbbox():
@@ -153,6 +165,7 @@ if __name__ == "__main__":
     qemu, kernel, initrd = sys.argv[1:4]
     parser = argparse.ArgumentParser()
     parser.add_argument("--screenshots", type=Path)
+    parser.add_argument("--resolution", default="1280x800", help="VM display, e.g. 1920x1080")
     args = parser.parse_args(sys.argv[4:])
     with tempfile.TemporaryDirectory() as tmp:
-        test_vm(qemu, kernel, initrd, Path(tmp), args.screenshots)
+        test_vm(qemu, kernel, initrd, Path(tmp), args.screenshots, args.resolution)

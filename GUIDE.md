@@ -4,7 +4,7 @@
 
 The flake targets x86_64 NixOS 26.11 with a systemd initrd. It selects a patched Plymouth package, includes evdev, common USB and I²C HID modules and XKB data, and leaves the theme and disk configuration to the host. A graphical Plymouth theme and working early KMS are required. If a driver or firmware loads only after unlock, include it in the initrd. Check the device's actual transport, GPU and firmware requirements first.
 
-For other distributions, apply the five patches in order to [Plymouth 3d8a393](https://gitlab.freedesktop.org/plymouth/plymouth/-/commit/3d8a3934572338189be7df9c2f4a1593e6fec435). Build with Meson, udev, DRM, libevdev and libxkbcommon. Install the matching daemon, libraries and plugins together. Regenerate the initramfs with the distribution's Plymouth hook and include the XKB rules, symbols, types, keycodes and compatibility data, udev input rules, evdev, GPU and touch drivers and firmware. Set XKB_CONFIG_ROOT for plymouthd if the data is outside libxkbcommon's search path. The keyboard uses built-in glyphs. No extra font or compositor is needed. Only NixOS has been tested.
+For other distributions, apply the six patches in order to [Plymouth 3d8a393](https://gitlab.freedesktop.org/plymouth/plymouth/-/commit/3d8a3934572338189be7df9c2f4a1593e6fec435). Before building, run `python3 render-labels.py path/to/ComicShannsMonoNerdFontMono-Bold.otf > src/daemon/osk-atlas.h` from the patched source tree using this repository’s generator and Pillow. Build with Meson, udev, DRM, libevdev and libxkbcommon. Install the matching daemon, libraries and plugins together. Regenerate the initramfs with the distribution's Plymouth hook and include the XKB rules, symbols, types, keycodes and compatibility data, udev input rules, evdev, GPU and touch drivers and firmware. Set XKB_CONFIG_ROOT for plymouthd if the data is outside libxkbcommon's search path. The keyboard uses built-in glyphs. No extra font or compositor is needed. Only NixOS has been tested.
 
 ## Appearance
 
@@ -14,14 +14,17 @@ The defaults work with unmodified themes. To customize them, add this NixOS sett
 boot.plymouth.extraConfig = ''
   [OnScreenKeyboard]
   HeightPercent=40
-  BackgroundColor=0x101923
-  KeyColor=0x25394d
-  PressedKeyColor=0x99def1
-  ModifierColor=0x384f65
-  EnterColor=0x7ce0cb
-  TextColor=0xf2f7ff
+  FeedbackMs=160
+  BackgroundColor=0x071116
+  KeyColor=0x192832
+  PressedKeyColor=0x65e8e1
+  ModifierColor=0x30434e
+  EnterColor=0x85f0ca
+  TextColor=0xfff5dc
 '';
 ```
+
+A released key stays highlighted for 160 ms, or until the next touch. Set `FeedbackMs` to 0 for immediate clearing or choose up to 500 ms. A longer flash makes tapped keys easier to see for anyone nearby. Enter and Hide close the overlay immediately. A small dot indicates a latched modifier. The build renders [Comic Shanns Mono](https://github.com/ryanoasis/nerd-fonts/tree/master/patched-fonts/ComicShannsMono) Bold into 17 sizes. The keyboard selects a size from the available key space and display scale.
 
 The keyboard occupies the bottom of the display. Reduce the height if it covers your theme's prompt. Shift and AltGr apply to one key. Caps Lock toggles. The physical keyboard keeps its own layout. Touch uses XKB US altgr-intl with US legends. Third-level labels, combining dead keys, other layouts, animation and script callbacks are not implemented.
 
@@ -39,6 +42,7 @@ nix develop
 nix build .#source
 nix flake check
 nix run .#test -- --screenshots ./captures
+nix run .#test -- --resolution 800x1280
 nix build .#archive
 ```
 

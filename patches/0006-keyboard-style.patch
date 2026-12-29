@@ -1,0 +1,372 @@
+diff --git a/src/daemon/ply-osk.c b/src/daemon/ply-osk.c
+index a5548ea..8539b28 100644
+--- a/src/daemon/ply-osk.c
++++ b/src/daemon/ply-osk.c
+@@ -59,7 +59,8 @@ static const osk_key_t keys[] = {
+ struct _ply_osk {
+         double top;
+         uint32_t background, key_color, modifier_color, pressed_color, accent, label_color;
+-        const osk_key_t *pressed;
++        const osk_key_t *pressed, *flash;
++        unsigned feedback_ms;
+         unsigned int modifiers;
+         unsigned int last_modifiers;
+ };
+@@ -77,12 +78,13 @@ ply_osk_new (void)
+         ply_key_file_load (file);
+         height = ply_key_file_get_ulong (file, "OnScreenKeyboard", "HeightPercent", 40);
+         keyboard->top = 1.0 - CLAMP (height, 20, 70) / 100.0;
+-        keyboard->background = ply_key_file_get_ulong (file, "OnScreenKeyboard", "BackgroundColor", 0x101923);
+-        keyboard->key_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "KeyColor", 0x25394d);
+-        keyboard->modifier_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "ModifierColor", 0x384f65);
+-        keyboard->pressed_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "PressedKeyColor", 0x99def1);
+-        keyboard->accent = ply_key_file_get_ulong (file, "OnScreenKeyboard", "EnterColor", 0x7ce0cb);
+-        keyboard->label_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "TextColor", 0xf2f7ff);
++        keyboard->background = ply_key_file_get_ulong (file, "OnScreenKeyboard", "BackgroundColor", 0x071116);
++        keyboard->key_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "KeyColor", 0x192832);
++        keyboard->modifier_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "ModifierColor", 0x30434e);
++        keyboard->pressed_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "PressedKeyColor", 0x65e8e1);
++        keyboard->accent = ply_key_file_get_ulong (file, "OnScreenKeyboard", "EnterColor", 0x85f0ca);
++        keyboard->label_color = ply_key_file_get_ulong (file, "OnScreenKeyboard", "TextColor", 0xfff5dc);
++        keyboard->feedback_ms = MIN (500, ply_key_file_get_ulong (file, "OnScreenKeyboard", "FeedbackMs", 160));
+         ply_key_file_free (file);
+         return keyboard;
+ }
+@@ -128,6 +130,7 @@ ply_osk_touch (ply_osk_t *keyboard, int phase, double x, double y)
+ 
+         switch (phase) {
+         case 0:
++                keyboard->flash = NULL;
+                 keyboard->pressed = key;
+                 return 0;
+         case 1:
+@@ -147,6 +150,8 @@ ply_osk_touch (ply_osk_t *keyboard, int phase, double x, double y)
+         if (key == NULL)
+                 return 0;
+ 
++        if (keyboard->feedback_ms)
++                keyboard->flash = key;
+         unsigned int modifier = modifier_for_key (key->code);
+         if (modifier != 0) {
+                 keyboard->modifiers ^= modifier;
+@@ -164,56 +169,21 @@ ply_osk_modifiers (ply_osk_t *keyboard)
+         return keyboard->last_modifiers;
+ }
+ 
+-/* Original 5×7 glyphs. Each byte describes one scanline, highest bit at left. */
+-static const uint8_t glyphs[128][7] = {
+-        ['A'] = { 14,17,17,31,17,17,17 }, ['B'] = { 30,17,17,30,17,17,30 },
+-        ['C'] = { 14,17,16,16,16,17,14 }, ['D'] = { 30,17,17,17,17,17,30 },
+-        ['E'] = { 31,16,16,30,16,16,31 }, ['F'] = { 31,16,16,30,16,16,16 },
+-        ['G'] = { 14,17,16,23,17,17,14 }, ['H'] = { 17,17,17,31,17,17,17 },
+-        ['I'] = { 14, 4, 4, 4, 4, 4,14 }, ['J'] = {  7, 2, 2, 2, 2,18,12 },
+-        ['K'] = { 17,18,20,24,20,18,17 }, ['L'] = { 16,16,16,16,16,16,31 },
+-        ['M'] = { 17,27,21,21,17,17,17 }, ['N'] = { 17,25,21,19,17,17,17 },
+-        ['O'] = { 14,17,17,17,17,17,14 }, ['P'] = { 30,17,17,30,16,16,16 },
+-        ['Q'] = { 14,17,17,17,21,18,13 }, ['R'] = { 30,17,17,30,20,18,17 },
+-        ['S'] = { 15,16,16,14, 1, 1,30 }, ['T'] = { 31, 4, 4, 4, 4, 4, 4 },
+-        ['U'] = { 17,17,17,17,17,17,14 }, ['V'] = { 17,17,17,17,17,10, 4 },
+-        ['W'] = { 17,17,17,21,21,27,17 }, ['X'] = { 17,17,10, 4,10,17,17 },
+-        ['Y'] = { 17,17,10, 4, 4, 4, 4 }, ['Z'] = { 31, 1, 2, 4, 8,16,31 },
+-        ['a'] = {  0, 0,14, 1,15,17,15 }, ['b'] = { 16,16,30,17,17,17,30 },
+-        ['c'] = {  0, 0,14,17,16,17,14 }, ['d'] = {  1, 1,15,17,17,17,15 },
+-        ['e'] = {  0, 0,14,17,31,16,14 }, ['f'] = {  6, 8,30, 8, 8, 8, 8 },
+-        ['g'] = {  0, 0,15,17,15, 1,14 }, ['h'] = { 16,16,30,17,17,17,17 },
+-        ['i'] = {  4, 0,12, 4, 4, 4,14 }, ['j'] = {  2, 0, 6, 2, 2,18,12 },
+-        ['k'] = { 16,16,18,20,24,20,18 }, ['l'] = { 12, 4, 4, 4, 4, 4,14 },
+-        ['m'] = {  0, 0,26,21,21,21,21 }, ['n'] = {  0, 0,30,17,17,17,17 },
+-        ['o'] = {  0, 0,14,17,17,17,14 }, ['p'] = {  0, 0,30,17,17,30,16 },
+-        ['q'] = {  0, 0,15,17,17,15, 1 }, ['r'] = {  0, 0,22,25,16,16,16 },
+-        ['s'] = {  0, 0,15,16,14, 1,30 }, ['t'] = {  8, 8,30, 8, 8, 8, 6 },
+-        ['u'] = {  0, 0,17,17,17,19,13 }, ['v'] = {  0, 0,17,17,17,10, 4 },
+-        ['w'] = {  0, 0,17,17,21,21,10 }, ['x'] = {  0, 0,17,10, 4,10,17 },
+-        ['y'] = {  0, 0,17,17,15, 1,14 }, ['z'] = {  0, 0,31, 2, 4, 8,31 },
+-        ['0'] = { 14,17,19,21,25,17,14 }, ['1'] = {  4,12, 4, 4, 4, 4,14 },
+-        ['2'] = { 14,17, 1, 2, 4, 8,31 }, ['3'] = { 30, 1, 1,14, 1, 1,30 },
+-        ['4'] = {  2, 6,10,18,31, 2, 2 }, ['5'] = { 31,16,16,30, 1, 1,30 },
+-        ['6'] = { 14,16,16,30,17,17,14 }, ['7'] = { 31, 1, 2, 4, 8, 8, 8 },
+-        ['8'] = { 14,17,17,14,17,17,14 }, ['9'] = { 14,17,17,15, 1, 1,14 },
+-        ['`'] = {  8, 4, 2, 0, 0, 0, 0 }, ['~'] = {  0, 0, 9,22, 0, 0, 0 },
+-        ['!'] = {  4, 4, 4, 4, 4, 0, 4 }, ['@'] = { 14,17,23,21,23,16,14 },
+-        ['#'] = { 10,10,31,10,31,10,10 }, ['$'] = {  4,15,20,14, 5,30, 4 },
+-        ['%'] = { 17, 2, 4, 4, 8,16,17 }, ['^'] = {  4,10,17, 0, 0, 0, 0 },
+-        ['&'] = { 12,18,20, 8,21,18,13 }, ['*'] = {  0,21,14,31,14,21, 0 },
+-        ['('] = {  2, 4, 8, 8, 8, 4, 2 }, [')'] = {  8, 4, 2, 2, 2, 4, 8 },
+-        ['-'] = {  0, 0, 0,31, 0, 0, 0 }, ['_'] = {  0, 0, 0, 0, 0, 0,31 },
+-        ['['] = { 14, 8, 8, 8, 8, 8,14 }, [']'] = { 14, 2, 2, 2, 2, 2,14 },
+-        ['{'] = {  6, 8, 8,16, 8, 8, 6 }, ['}'] = { 12, 2, 2, 1, 2, 2,12 },
+-        [';'] = {  0, 0, 4, 0, 4, 4, 8 }, [':'] = {  0, 0, 4, 0, 4, 0, 0 },
+-        ['\''] = {  4, 4, 8, 0, 0, 0, 0 }, ['"'] = { 10,10, 0, 0, 0, 0, 0 },
+-        ['\\'] = { 16, 8, 8, 4, 2, 2, 1 }, ['|'] = {  4, 4, 4, 4, 4, 4, 4 },
+-        [','] = {  0, 0, 0, 0, 4, 4, 8 }, ['<'] = {  1, 2, 4, 8, 4, 2, 1 },
+-        ['.'] = {  0, 0, 0, 0, 0, 0, 4 }, ['>'] = { 16, 8, 4, 2, 4, 8,16 },
+-        ['/'] = {  1, 2, 2, 4, 8, 8,16 }, ['?'] = { 14,17, 1, 2, 4, 0, 4 },
+-        ['='] = {  0, 0,31, 0,31, 0, 0 }, ['+'] = {  0, 4, 4,31, 4, 4, 0 },
+-};
++unsigned
++ply_osk_feedback_ms (ply_osk_t *keyboard)
++{
++        return keyboard->flash ? keyboard->feedback_ms : 0;
++}
++
++void
++ply_osk_clear_feedback (ply_osk_t *keyboard)
++{
++        keyboard->flash = NULL;
++}
++
++#include "osk-atlas.h"
++
++enum { SHIFT_ICON = 127, DELETE_ICON, RETURN_ICON, HIDE_ICON, SPACE_ICON };
+ 
+ static void
+ fill (ply_pixel_buffer_t *buffer, int x, int y, int width, int height, uint32_t color)
+@@ -223,80 +193,133 @@ fill (ply_pixel_buffer_t *buffer, int x, int y, int width, int height, uint32_t
+ }
+ 
+ static void
+-draw_label (ply_pixel_buffer_t *buffer,
+-            const char *label, int x, int y, int width, int height, uint32_t color)
++rounded (ply_pixel_buffer_t *buffer, int x, int y, int w, int h, int r, uint32_t color)
+ {
+-        int glyph_width = (int) strlen (label) * 6 - 1;
+-        int scale = (width - 4) / glyph_width;
+-        if (scale > height / 10)
+-                scale = height / 10;
+-        if (scale < 1)
+-                return;
++        int inset = r;
++
++        if (h > 2 * r)
++                fill (buffer, x, y + r, w, h - 2 * r, color);
++        for (int i = 0; i < r; i++) {
++                int dy = 2 * (r - i) - 1;
++                while (inset > 0 && (2 * (r - inset) + 1) * (2 * (r - inset) + 1) + dy * dy <= 4 * r * r)
++                        inset--;
++                if (w > 2 * inset) {
++                        fill (buffer, x + inset, y + i, w - 2 * inset, 1, color);
++                        fill (buffer, x + inset, y + h - i - 1, w - 2 * inset, 1, color);
++                }
++        }
++}
+ 
+-        int left = x + (width - glyph_width * scale) / 2;
+-        int top = y + (height - 7 * scale) / 2;
++/* Masks are rasterized offline. Select a resolution in physical pixels so
++ * scaled displays retain fine strokes without any boot-time font lookup. */
++static void
++legend (ply_pixel_buffer_t *buffer, const char *text, int icon, int cx, int cy,
++        int size, int max_width, int max_height, uint32_t rgb)
++{
++        int scale = ply_pixel_buffer_get_device_scale (buffer);
++        int n = icon ? 1 : (int) strlen (text);
++        int i = sizeof atlas / sizeof atlas[0] - 1;
++        int cell, w, h;
++        uint32_t pixels[108 * 108];
+ 
+-        for (const char *letter = label; *letter != '\0'; letter++, left += 6 * scale) {
+-                for (int row = 0; row < 7; row++) {
+-                        uint8_t bits = glyphs[(unsigned char) *letter][row];
+-                        int column = 0;
+-                        while (column < 5) {
+-                                if (!(bits & (16 >> column))) {
+-                                        column++;
+-                                        continue;
+-                                }
+-                                int start = column;
+-                                do {
+-                                        column++;
+-                                } while (column < 5 && (bits & (16 >> column)));
+-                                fill (buffer, left + start * scale, top + row * scale,
+-                                      (column - start) * scale, scale, color);
++        for (;;) {
++                cell = (atlas[i].size * 6 + 5) / 10;
++                w = icon ? atlas[i].size : cell * n;
++                h = atlas[i].size;
++                if ((int) atlas[i].size <= size * scale && w <= max_width * scale &&
++                    h <= max_height * scale)
++                        break;
++                if (--i < 0)
++                        return;
++        }
++        for (int j = 0; j < n; j++) {
++                int code = icon ? icon : (unsigned char) text[j];
++                const typeof (atlas[0].glyphs[0]) *g = &atlas[i].glyphs[code];
++                if (g->w * g->h > sizeof pixels / sizeof pixels[0])
++                        continue;
++                int x = cx * scale - w / 2 + j * cell + ((icon ? w : cell) - (int) g->w) / 2;
++                int y = cy * scale - (int) g->h / 2;
++                if (n > 1)
++                        y += g->dy;
++                /* Snap the origin and pad the mask to the logical grid. */
++                int stride = ((int) g->w + scale - 1) / scale * scale;
++                int rows = ((int) g->h + scale - 1) / scale * scale;
++                if (stride * rows > (int) (sizeof pixels / sizeof pixels[0]))
++                        continue;
++                ply_rectangle_t area = { .x = x / scale * scale, .y = y / scale * scale,
++                                         .width = stride, .height = rows };
++                memset (pixels, 0, stride * rows * sizeof *pixels);
++                for (unsigned row = 0; row < g->h; row++)
++                        for (unsigned col = 0; col < g->w; col++) {
++                                uint32_t a = coverage[g->offset + row * g->w + col];
++                                pixels[row * stride + col] = a << 24 |
++                                        ((rgb >> 16 & 255) * a / 255) << 16 |
++                                        ((rgb >> 8 & 255) * a / 255) << 8 |
++                                        (rgb & 255) * a / 255;
+                         }
+-                }
++                ply_pixel_buffer_fill_with_argb32_data_at_opacity_with_clip_and_scale (
++                        buffer, &area, NULL, pixels, 1.0, scale);
+         }
+ }
+ 
+ void
+ ply_osk_draw (ply_osk_t *keyboard, ply_pixel_buffer_t *buffer, int width, int height)
+ {
+-        const uint32_t background = keyboard->background;
+-        const uint32_t key_color = keyboard->key_color;
+-        const uint32_t modifier_color = keyboard->modifier_color;
+-        const uint32_t pressed_color = keyboard->pressed_color;
+-        const uint32_t accent = keyboard->accent;
+-        const uint32_t label_color = keyboard->label_color;
+         int top = (int) (height * keyboard->top);
+         int panel_height = height - top;
+-        int gap = panel_height / 100;
+-        if (gap < 1)
+-                gap = 1;
++        int unit = MIN (width / COLUMNS, panel_height / ROWS);
++        int gap = MAX (1, unit / 20);
+ 
+-        fill (buffer, 0, top, width, panel_height, background);
++        fill (buffer, 0, top, width, panel_height, keyboard->background);
+         for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+                 const osk_key_t *key = &keys[i];
+-                unsigned int modifier = modifier_for_key (key->code);
+-                bool highlight = keyboard->pressed == key || (keyboard->modifiers & modifier);
+-                bool uppercase = keyboard->modifiers & PLY_OSK_SHIFT;
+-                if (key->label[0] >= 'a' && key->label[0] <= 'z' && keyboard->modifiers & PLY_OSK_CAPS)
+-                        uppercase = !uppercase;
+-                const char *label = uppercase && key->shifted_label ? key->shifted_label : key->label;
+-                uint32_t color = key_color;
+-                if (modifier || key->code == KEY_BACKSPACE || key->code == DISMISS)
+-                        color = modifier_color;
+-                if (key->code == KEY_ENTER)
+-                        color = accent;
+-                if (highlight)
+-                        color = pressed_color;
+-
++                unsigned modifier = modifier_for_key (key->code);
++                bool down = keyboard->pressed == key;
++                bool lit = down || keyboard->flash == key;
++                bool locked = keyboard->modifiers & modifier;
++                bool upper = keyboard->modifiers & PLY_OSK_SHIFT;
++                bool letter = key->label[0] >= 'a' && key->label[0] <= 'z';
++                if (letter && (keyboard->modifiers & PLY_OSK_CAPS))
++                        upper = !upper;
++                const char *label = upper && key->shifted_label ? key->shifted_label : key->label;
+                 int x = width * key->column / COLUMNS + gap;
+-                int right = width * (key->column + key->span) / COLUMNS - gap;
+                 int y = top + panel_height * key->row / ROWS + gap;
+-                int bottom = top + panel_height * (key->row + 1) / ROWS - gap;
+-                if (right <= x || bottom <= y)
++                int w = width * (key->column + key->span) / COLUMNS - gap - x;
++                int h = top + panel_height * (key->row + 1) / ROWS - gap - y;
++                if (w < 6 || h < 6)
+                         continue;
+-
+-                fill (buffer, x, y, right - x, bottom - y, color);
+-                draw_label (buffer, label, x, y, right - x, bottom - y,
+-                            highlight || key->code == KEY_ENTER ? background : label_color);
++                int radius = MAX (2, MIN (w, h) / 6);
++                int rim = MAX (1, unit / 30);
++                int icon = 0;
++                switch (key->code) {
++                case KEY_LEFTSHIFT: icon = SHIFT_ICON; break;
++                case KEY_BACKSPACE: icon = DELETE_ICON; break;
++                case KEY_ENTER: icon = RETURN_ICON; break;
++                case DISMISS: icon = HIDE_ICON; break;
++                case KEY_SPACE: icon = SPACE_ICON; break;
++                }
++                bool action = modifier || key->code == KEY_BACKSPACE || key->code == DISMISS;
++                uint32_t face = action ? keyboard->modifier_color : keyboard->key_color;
++                if (key->code == KEY_ENTER)
++                        face = keyboard->accent;
++                if (lit)
++                        face = keyboard->pressed_color;
++                uint32_t ink = lit || key->code == KEY_ENTER ? keyboard->background : keyboard->label_color;
++                uint32_t edge = locked ? keyboard->accent : lit || key->code == KEY_ENTER ? 0xbffff1 : 0x455664;
++                rounded (buffer, x, y, w, h, radius, edge);
++                rounded (buffer, x, y + rim, w, h - rim, radius, face);
++                int cx = x + w / 2, cy = y + h / 2 + (down ? rim : 0);
++                int size = unit * (icon ? 56 : action ? 44 : 62) / 100;
++                legend (buffer, label, icon, cx, cy, size, action ? w * 4 / 5 : w - 6, h - 4, ink);
++                if (!letter && key->shifted_label && w >= 44 && h >= 31) {
++                        const char *hint = upper ? key->label : key->shifted_label;
++                        legend (buffer, hint, 0, x + w * 82 / 100, y + h * 27 / 100,
++                                unit / 3, w / 4, h / 2, lit ? ink : 0xb3c6d0);
++                }
++                if (locked) {
++                        int r = MAX (2, unit / 15);
++                        rounded (buffer, x + w - 3 * r, y + r, 2 * r, 2 * r, r,
++                                 lit ? ink : keyboard->accent);
++                }
+         }
+ }
+diff --git a/src/daemon/ply-osk.h b/src/daemon/ply-osk.h
+index fa0153a..df6cd13 100644
+--- a/src/daemon/ply-osk.h
++++ b/src/daemon/ply-osk.h
+@@ -13,6 +13,8 @@ enum {
+ };
+ 
+ ply_osk_t *ply_osk_new (void);
++unsigned ply_osk_feedback_ms (ply_osk_t *keyboard);
++void ply_osk_clear_feedback (ply_osk_t *keyboard);
+ void ply_osk_free (ply_osk_t *keyboard);
+ 
+ void ply_osk_draw (ply_osk_t          *keyboard,
+diff --git a/src/daemon/plymouthd-touch.c b/src/daemon/plymouthd-touch.c
+index f14aed3..3692011 100644
+--- a/src/daemon/plymouthd-touch.c
++++ b/src/daemon/plymouthd-touch.c
+@@ -32,10 +32,22 @@ detach (ply_pixel_display_t *display, void *data)
+         ply_pixel_display_set_overlay (display, NULL, NULL);
+ }
+ 
++static void
++expire_feedback (void *data, ply_event_loop_t *loop)
++{
++        plymouthd_t *daemon = data;
++
++        if (daemon->osk) {
++                ply_osk_clear_feedback (daemon->osk);
++                plymouthd_devices_for_each_pixel_display (daemon->devices, plymouthd_touch_attach, daemon);
++        }
++}
++
+ static void
+ dismiss (plymouthd_t *daemon)
+ {
+         if (daemon->osk) {
++                ply_event_loop_stop_watching_for_timeout (daemon->loop, expire_feedback, daemon);
+                 plymouthd_devices_for_each_pixel_display (daemon->devices, detach, NULL);
+                 ply_osk_free (daemon->osk);
+                 daemon->osk = NULL;
+@@ -160,12 +172,17 @@ on_touch (void *data, int phase, double x, double y)
+         default:
+                 break;
+         }
++        if (phase == PLY_TOUCH_DOWN)
++                ply_event_loop_stop_watching_for_timeout (daemon->loop, expire_feedback, daemon);
+         key = ply_osk_touch (daemon->osk, phase, x, y);
+         if (key < 0) {
+                 dismiss (daemon);
+                 return;
+         }
+         plymouthd_devices_for_each_pixel_display (daemon->devices, plymouthd_touch_attach, daemon);
++        if (phase == PLY_TOUCH_RELEASE && ply_osk_feedback_ms (daemon->osk))
++                ply_event_loop_watch_for_timeout (daemon->loop, ply_osk_feedback_ms (daemon->osk) / 1000.0,
++                                                  expire_feedback, daemon);
+         if (key > 0)
+                 type_key (daemon, splash, key);
+ }

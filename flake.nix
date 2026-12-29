@@ -17,6 +17,10 @@
           inherit rev;
           hash = "sha256-B5bjPwA9SQTYJRBjU3XN078dg/4e2S7r0IhVxAP4xQo=";
         };
+        postPatch = old.postPatch + ''
+          fontDir=${pkgs.nerd-fonts.comic-shanns-mono}/share/fonts/opentype/NerdFonts/ComicShannsMono
+          ${python}/bin/python ${./render-labels.py} "$fontDir/ComicShannsMonoNerdFontMono-Bold.otf" > src/daemon/osk-atlas.h
+        '';
         doCheck = true;
         checkPhase = "meson test --print-errorlogs touch plymouthd-interaction splash-core-pixel-buffer";
         env = old.env // {
@@ -28,6 +32,7 @@
           ./patches/0003-keyboard.patch
           ./patches/0004-daemon.patch
           ./patches/0005-tests.patch
+          ./patches/0006-keyboard-style.patch
         ];
       });
       asset = "plymouth-touch-x86_64-linux.tar.gz";
@@ -38,8 +43,8 @@
         tar --sort=name --mtime=@1 --owner=0 --group=0 -C release -czf $out .
       '';
       download = pkgs.fetchurl {
-        url = "https://github.com/Soziapath/plymouth-touch/releases/download/v1.0.0/${asset}";
-        hash = "sha256-PHz3QP8ePhYaGXLLEBaVfO/yQLu94wcoZZZo7KZMuVc=";
+        url = "https://github.com/Soziapath/plymouth-touch/releases/download/v1.1.0/${asset}";
+        hash = "sha256-ObYB7x8hapGYGoWARKgrt5U2k2v4F9TWz2MO2+vO74Y=";
       };
       # Rebase self references without recompiling. Realize all external
       # store references from the same locked package set as the producer.
